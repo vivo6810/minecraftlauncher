@@ -3,14 +3,21 @@ name: Build & Release TwilightLauncher
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      repair_release:
+        description: Rebuild assets of an existing release from its exact tagged source
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -22,7 +29,6 @@ env:
 jobs:
   build-desktop:
     name: Build (${{ matrix.label }})
-    if: github.ref == 'refs/heads/main'
     strategy:
       fail-fast: true
       matrix:
@@ -89,6 +95,7 @@ jobs:
 
       - name: Build Tauri native bundles
         env:
+          TWILIGHT_MICROSOFT_CLIENT_ID: ${{ vars.TWILIGHT_MICROSOFT_CLIENT_ID }}
           NO_STRIP: "true"
         run: npx tauri build
 
@@ -119,8 +126,13 @@ jobs:
           if-no-files-found: error
 
   publish-release:
+    concurrency:
+      group: twilight-release-publisher
+      queue: max
     name: Publish GitHub Release
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.repair_release && startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: write
     needs: build-desktop
     runs-on: ubuntu-22.04
     steps:
@@ -133,14 +145,19 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Create or update GitHub Release and upload assets
+      - name: Publish a new version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPAIR_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.repair_release }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           VERSION="$(jq -r '.version' src-tauri/tauri.conf.json)"
           TAG="v${VERSION}"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "$TAG" ]]; then
+            echo "::error::Tag and embedded app version differ."
+            exit 1
+          fi
           cd release-assets
           files=(*)
           if [ "${#files[@]}" -eq 0 ]; then
@@ -150,14 +167,48 @@ jobs:
           ls -lh -- "${files[@]}"
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" --clobber -- "${files[@]}" SHA256SUMS.txt
-            gh release edit "${TAG}" --title "TwilightLauncher ${TAG}" --draft=false --latest
+          # Upload to a draft so interrupted uploads can resume before the version goes live.
+          if info=$(gh release view "${TAG}" --json isDraft,targetCommitish); then
+            if [[ $(jq -r '.isDraft' <<<"$info") != true ]]; then
+              if [[ "$REPAIR_RELEASE" == true ]]; then
+                git fetch --no-tags origin "refs/tags/${TAG}"
+                [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]] || {
+                  echo "::error::A release repair must use the exact tagged source."
+                  exit 1
+                }
+                gh release upload "${TAG}" --clobber -- "${files[@]}" SHA256SUMS.txt
+                exit 0
+              fi
+              echo "::error::Release ${TAG} already exists. Bump the version for a different build."
+              exit 1
+            fi
+            # Drafts can be retargeted until their tag is created.
+            existing_tag=$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
+            if [[ -n "$existing_tag" ]]; then
+              git fetch --no-tags origin "refs/tags/${TAG}"
+              [[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]] || {
+                echo "::error::The release tag already points to another commit."
+                exit 1
+              }
+            fi
+            gh release edit "${TAG}" --target "${GITHUB_SHA}"
           else
-            gh release create "${TAG}" \
-              --target "${GITHUB_SHA}" \
-              --title "TwilightLauncher ${TAG}" \
-              --generate-notes \
-              --latest \
-              -- "${files[@]}" SHA256SUMS.txt
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --draft \
+              --title "TwilightLauncher ${TAG}" --generate-notes
           fi
+          gh release upload "${TAG}" --clobber -- "${files[@]}" SHA256SUMS.txt
+          asset_list=$(gh release view "${TAG}" --json assets --jq '.assets[].name')
+          while IFS= read -r asset; do
+            if [[ ! -f "$asset" ]]; then
+              gh release delete-asset "${TAG}" "$asset" --yes
+            fi
+          done <<<"$asset_list"
+          # Build completion order can differ from version order. This check runs under the publisher lock.
+          latest_tag=$(gh api graphql -F owner="$GITHUB_REPOSITORY_OWNER" -F name="${GITHUB_REPOSITORY#*/}" \
+            -f query='query($owner:String!,$name:String!){repository(owner:$owner,name:$name){latestRelease{tagName}}}' \
+            --jq '.data.repository.latestRelease.tagName // ""')
+          promote=true
+          if [[ -n "$latest_tag" ]] && dpkg --compare-versions "$VERSION" lt "${latest_tag#v}"; then
+            promote=false
+          fi
+          gh release edit "${TAG}" --draft=false --latest="$promote"
